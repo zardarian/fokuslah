@@ -1,3 +1,19 @@
+package part1
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+var db *sql.DB
+
 func CompleteSession(w http.ResponseWriter, r *http.Request) {
 	// Add context with timeout to prevent long-running requests
 	// This prevents resource exhaustion and ensures timely responses
@@ -8,6 +24,7 @@ func CompleteSession(w http.ResponseWriter, r *http.Request) {
 		UserID  string `json:"user_id"`
 		Answers []struct {
 			QuestionID    string  `json:"question_id"`
+			Subject       string  `json:"subject"`
 			Subtopic      string  `json:"subtopic"`
 			TrapType      *string `json:"trap_type"` // null if no trap
 			IsCorrect     bool    `json:"is_correct"`
@@ -35,7 +52,18 @@ func CompleteSession(w http.ResponseWriter, r *http.Request) {
 
 	sessionID := uuid.New().String()
 
-	// 3. Implement Transaction to ensure data integrity
+	// Validate input data to ensure required fields are present and correctly formatted
+	// This prevents processing of invalid data and provides clear feedback to clients about what is wrong with their request
+	if payload.UserID == "" {
+		http.Error(w, "user_id is required", http.StatusBadRequest)
+		return
+	}
+	if len(payload.Answers) == 0 {
+		http.Error(w, "no answers provided", http.StatusBadRequest)
+		return
+	}
+
+	// Implement Transaction to ensure data integrity
 	// This ensures that all database operations either succeed or fail together, preventing partial data states
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -45,10 +73,11 @@ func CompleteSession(w http.ResponseWriter, r *http.Request) {
 	defer tx.Rollback()
 
 	// Insert session record
+	// Assume 1 session exams using paper type of the first question for simplicity
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO sessions (id, user_id, session_type, status, paper_type, started_at, ended_at, created_at)
 		VALUES ($1, $2, $3, $4, $5, NOW(), NOW(), NOW())
-	`, sessionID, payload.UserID, "practice", "completed", "main"); err != nil {
+	`, sessionID, payload.UserID, "practice", "completed", payload.Answers[0].PaperType); err != nil {
 		http.Error(w, "failed to insert session", http.StatusInternalServerError)
 		return
 	}
@@ -57,7 +86,7 @@ func CompleteSession(w http.ResponseWriter, r *http.Request) {
 	// This reduces the number of database round-trips, improving performance when inserting multiple records
 	queryAttempts := `
         INSERT INTO attempts (
-            user_id, question_id, session_id, subtopic, trap_type,
+            user_id, question_id, session_id, subtopic, trap_type, subject,
             is_correct, student_answer, marks, difficulty, paper_type,
             time_spent_seconds, time_started_at, time_ended_at
         ) VALUES `
@@ -65,10 +94,10 @@ func CompleteSession(w http.ResponseWriter, r *http.Request) {
 	valuesAttempts := []string{}
 	for i, answer := range payload.Answers {
 		// Building the bulk insert query with parameter placeholders
-		valuesAttempts = append(valuesAttempts, fmt.Sprintf("($%d, $%d, $%d, $%d, $%d, $%d, $%d, $%d, $%d, $%d, $%d, NOW(), NOW())",
-			i*11+1, i*11+2, i*11+3, i*11+4, i*11+5, i*11+6, i*11+7, i*11+8, i*11+9, i*11+10, i*11+11))
+		valuesAttempts = append(valuesAttempts, fmt.Sprintf("($%d, $%d, $%d, $%d, $%d, $%d, $%d, $%d, $%d, $%d, $%d, $%d, NOW(), NOW())",
+			i*12+1, i*12+2, i*12+3, i*12+4, i*12+5, i*12+6, i*12+7, i*12+8, i*12+9, i*12+10, i*12+11, i*12+12))
 		argsAttempts = append(argsAttempts, payload.UserID, answer.QuestionID, sessionID, answer.Subtopic,
-			answer.TrapType, answer.IsCorrect, answer.StudentAnswer,
+			answer.TrapType, answer.Subject, answer.IsCorrect, answer.StudentAnswer,
 			answer.Marks, answer.Difficulty, answer.PaperType, answer.TimeSpentSecs)
 
 		// Building subtopic aggregate for performance calculation
@@ -119,8 +148,8 @@ func CompleteSession(w http.ResponseWriter, r *http.Request) {
 	// Scan weakness on user_subtopic_performance to identify weak areas
 	rows, err := db.QueryContext(ctx, `
 		SELECT subtopic,
-			   total_attempts,
-			   wrong_attempts
+			   total_attempts as total,
+			   wrong_attempts as wrong
 		FROM user_subtopic_performance
 		WHERE user_id = $1
 	`, payload.UserID)
@@ -139,19 +168,26 @@ func CompleteSession(w http.ResponseWriter, r *http.Request) {
 
 	var weaknesses []WeaknessSummary
 	for rows.Next() {
-		var w WeaknessSummary
+		var ws WeaknessSummary
 		var total, wrong int
 		// Handle scanning errors properly
 		// This ensures that clients receive meaningful error messages and allows for easier debugging of data processing issues
-		if err := rows.Scan(&w.Subtopic, &total, &wrong); err != nil {
+		if err := rows.Scan(&ws.Subtopic, &total, &wrong); err != nil {
 			http.Error(w, "failed to scan performance data", http.StatusInternalServerError)
 			return
 		}
-		w.ErrorRate = float64(wrong) / float64(total) * 100
-		if w.ErrorRate > 40 {
-			weaknesses = append(weaknesses, w)
+
+		if total == 0 {
+			continue // Avoid division by zero
+		}
+		ws.ErrorRate = float64(wrong) / float64(total) * 100
+		if ws.ErrorRate > 40 {
+			weaknesses = append(weaknesses, ws)
 		}
 	}
 
-	json.NewEncoder(w).Encode(weaknesses)
+	if err := json.NewEncoder(w).Encode(weaknesses); err != nil {
+		http.Error(w, "failed to encode weaknesses", http.StatusInternalServerError)
+		return
+	}
 }
